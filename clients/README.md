@@ -35,6 +35,67 @@ Modes: dry-run (the default), background, guide (explain, point and draw;
 the client refuses every acting command itself) and drive (needs the app's
 consent flow, so the headless binaries refuse it).
 
+## Rust Live preview
+
+The Linux and Windows clients support time-limited, dry-run Live sessions. Start the service from the repository root with Python 3.12 and the pinned dependencies. In PowerShell, use `py -3.12` to create the environment and `.venv\Scripts\python.exe` for the two Python commands that follow.
+
+```sh
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -e .
+.venv/bin/python -m freefall.cli serve --provider fake:demo --decider local
+```
+
+In another terminal, run the downloaded Windows CLI as `.\freefall-windows.exe` or the built Linux binary as shown below. The Linux AppImage also starts the service automatically if port 8765 is free. Use the AppImage by itself for the simplest offline demo.
+
+```sh
+cargo build --locked --manifest-path clients/Cargo.toml -p freefall-linux
+clients/target/debug/freefall-linux --fake --live-provider fake:fixture --refresh-ms 250 --seconds 5
+```
+
+Expect a frame count at the end. The scripted fixture does not narrate the screen. To test audio without a microphone, run the following command on Linux with FFmpeg installed.
+
+```sh
+ffmpeg -v error -f lavfi -i anullsrc=r=24000:cl=mono -t 1 -f s16le - | clients/target/debug/freefall-linux --fake --live-provider fake:fixture --pcm-stdin --seconds 3
+```
+
+Only use `--pcm-stdin` with a binary pipe containing little-endian 24 kHz mono signed PCM16. The client never opens a microphone. It reads up to 20 ms per chunk and queues at most three chunks. Input ending leaves the screen session running until the time limit. Quit early with Ctrl+C. Live prints transcripts and leaves spoken output off.
+
+**Privacy:** Omitting `--fake` enables desktop capture. Use `--private NAME` to limit capture to a supported window. Dry-run prevents input injection. It still sends media to the selected provider. With a hosted Live provider, screens and any piped audio can leave the machine. Configure credentials on the brain, never on the command line. The brain includes Gemini Live, OpenAI Realtime and Qwen adapters. Local text and vision providers such as Ollama use the separate `--text` path. A generic chat endpoint cannot accept a Live stream.
+
+To test a built binary with an isolated service, use `.venv/bin/python clients/scripts/check_live.py clients/target/debug/freefall-linux`. This checks pacing, audio framing, rejection of malformed samples and unsupported providers, and a subsequent text task. See the [architecture notes](skydive-research.md) for known limits.
+
+## Feedback and screen refresh
+
+The Rust Linux and Windows clients print each reply and completed command
+batch as it arrives. A slow model can still take time to produce its first
+reply. While a task is pending, the clients wait 1000 ms between screen
+captures by default. Use `--refresh-ms 250` to request a fresh screen up to
+four times per second. The accepted range is 100 to 1000 ms. Capture,
+encoding, output and transport add time to each cycle.
+
+To try this without a key or desktop access, start the scripted brain from
+the repository root and keep its terminal open.
+
+```sh
+.venv/bin/python clients/scripts/fake_brain.py --data-dir .scratch/fake-brain
+```
+
+In another terminal, replace PORT with the number it printed. On Windows,
+use the freefall-windows package instead.
+
+```sh
+cargo run --locked --manifest-path clients/Cargo.toml -p freefall-linux -- --fake --brain ws://127.0.0.1:PORT/v1/session --refresh-ms 250 --text "show me a dry run"
+```
+
+The fake client uses fixture data. With real capture, shorter intervals
+can send more screen data to the brain and increase CPU and network use.
+The client retains the last 16 frame mappings. If a slow model refers to
+a frame that has expired, the client refuses the action. Increase the
+interval if you see `no_frame_mapping`. The brain selects the model
+independently of the refresh interval. See the [provider options](../README.md)
+for local and hosted models. This option does not change the Swift app
+or enable continuous voice input.
+
 ## Linux client
 
 ```

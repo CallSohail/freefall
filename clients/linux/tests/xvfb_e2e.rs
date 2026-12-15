@@ -222,6 +222,9 @@ fn xvfb_end_to_end() {
             private: Some("freefall-fixture".into()),
             fake: false,
             seconds: 20,
+            live_provider: None,
+            pcm_stdin: false,
+            refresh: std::time::Duration::from_secs(1),
         };
         assert!(real.monitor.is_some(), "the XInput2 monitor started");
         let monitor = freefall_linux::require_monitor(Mode::DryRun, real.monitor).unwrap();
@@ -230,6 +233,24 @@ fn xvfb_end_to_end() {
             user_events: freefall_linux::user_monitor(monitor),
         };
         let out = runner::run_with(freefall_linux::CLIENT_NAME, &args, real.backends, hooks).unwrap();
+        let live = Args {
+            text: None,
+            live_provider: Some("fake:fixture".into()),
+            seconds: 2,
+            refresh: Duration::from_millis(250),
+            ..args
+        };
+        let mut lines = Vec::new();
+        freefall_linux::run_real(&live, |line| lines.push(line)).unwrap();
+        let frames: usize = lines
+            .last()
+            .unwrap()
+            .split_whitespace()
+            .nth(2)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((2..=8).contains(&frames), "{lines:?}");
         drop(brain.stdin.take());
         let _ = brain.wait();
         assert!(out[0].starts_with("session "), "{out:?}");

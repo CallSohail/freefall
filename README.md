@@ -20,6 +20,19 @@
 
 Freefall is a voice and screen agent for macOS that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
 
+## Freefall Live preview for Linux and Windows
+
+[Download the preview](https://github.com/CallSohail/freefall/releases/tag/realtime-preview-1) · [Setup, privacy and audio input](clients/README.md#rust-live-preview)
+
+The Linux X11 AppImage includes the Python service. The experimental Windows x64 CLI requires a separate Python service. Try the Linux demo without desktop access, a microphone or a model key.
+
+```sh
+chmod +x Freefall-x86_64.AppImage
+./Freefall-x86_64.AppImage --appimage-extract-and-run --fake --live-provider fake:fixture --refresh-ms 250 --seconds 5
+```
+
+The default text model may print a missing-key warning. This demo selects the offline Live fixture and prints a frame count. The macOS instructions below describe the upstream Swift app.
+
 ## Install
 
 macOS 14 or later. Linux and Windows builds are planned ([help wanted](https://github.com/walidboulanouar/freefall/issues/63)).

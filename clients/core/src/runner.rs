@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-//!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
+//!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N] [--refresh-ms N]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
@@ -27,6 +27,9 @@ pub struct Args {
     pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
+    pub refresh: Duration,
+    pub live_provider: Option<String>,
+    pub pcm_stdin: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -36,7 +39,10 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         mode: Mode::DryRun,
         private: None,
         fake: false,
+        live_provider: None,
+        pcm_stdin: false,
         seconds: 30,
+        refresh: Duration::from_secs(1),
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -47,6 +53,16 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
+            "--refresh-ms" => {
+                let ms = value()?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| (100..=1000).contains(n))
+                    .ok_or("--refresh-ms must be between 100 and 1000")?;
+                a.refresh = Duration::from_millis(ms);
+            }
+            "--live-provider" => a.live_provider = Some(value()?),
+            "--pcm-stdin" => a.pcm_stdin = true,
             "--fake" => a.fake = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
@@ -66,11 +82,18 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
     }
+    if a.pcm_stdin && a.live_provider.is_none() {
+        return Err("--pcm-stdin requires --live-provider".into());
+    }
+    if let Some(provider) = &a.live_provider {
+        if a.text.is_some() || a.mode != Mode::DryRun || a.seconds == 0 || provider.trim().is_empty() {
+            return Err("Live requires a provider, dry-run, positive duration and no --text".into());
+        }
+    }
     Ok(a)
 }
 
-pub const USAGE: &str =
-    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT | --live-provider MODEL [--pcm-stdin]] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--refresh-ms N]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -179,29 +202,27 @@ pub fn run_with_output(
     c.set_user_monitor(hooks.user_events);
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
+    if let Some(provider) = &a.live_provider {
+        return crate::live::run(&mut c, a, provider, &mut output);
+    }
     c.capture_once()?;
     let outcome = match &a.text {
         None => Ok(()), // a connection check
         Some(text) => {
             c.send_text(text)?;
             let start = Instant::now();
-            wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+            wait_for_task(
+                &mut c,
+                Duration::from_secs(a.seconds),
+                a.refresh,
+                || start.elapsed(),
+                &mut output,
+            )
         }
     };
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
-    for r in &c.results {
-        output(format!(
-            "{} ok={} {}",
-            r.cmd_id,
-            r.ok,
-            r.error.as_deref().unwrap_or_default()
-        ));
-    }
-    for s in &c.said {
-        output(format!("say: {s}"));
-    }
     if c.stopped() {
         output("stopped: Esc pressed twice".into());
     }
@@ -218,11 +239,14 @@ pub fn run_with_output(
 fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
+    refresh: Duration,
     mut elapsed: impl FnMut() -> Duration,
+    mut output: impl FnMut(String),
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
     loop {
-        let remaining = budget.saturating_sub(elapsed());
+        let now = elapsed();
+        let remaining = budget.saturating_sub(now);
         if remaining.is_zero() {
             break;
         }
@@ -230,7 +254,21 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
-        let event = c.pump(remaining.min(Duration::from_millis(100)))?;
+        let until_frame = refresh.saturating_sub(now.saturating_sub(last_frame));
+        let event = c.pump(remaining.min(Duration::from_millis(100)).min(until_frame));
+        // Deliver completed work even if sending the batch acknowledgement failed.
+        for r in c.results.drain(..) {
+            output(format!(
+                "{} ok={} {}",
+                r.cmd_id,
+                r.ok,
+                r.error.as_deref().unwrap_or_default()
+            ));
+        }
+        for s in c.said.drain(..) {
+            output(format!("say: {s}"));
+        }
+        let event = event?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
@@ -246,7 +284,7 @@ fn wait_for_task<T: Transport>(
         if now >= budget {
             break;
         }
-        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+        if now.saturating_sub(last_frame) >= refresh {
             c.capture_once()?;
             last_frame = elapsed();
         }
@@ -260,6 +298,56 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn replies_arrive_before_the_next_read_and_refresh_uses_the_requested_interval() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+        use std::cell::RefCell;
+
+        for invalid in ["0", "99", "1001", "abc"] {
+            assert!(parse_args(&s(&["--refresh-ms", invalid])).is_err());
+        }
+        let args = parse_args(&s(&["--refresh-ms", "250"])).unwrap();
+        let (transport, mut brain) = mem_pair();
+        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+        let mut c = Client::new(ClientConfig::new("test"), transport, backends);
+        for (i, (kind, data)) in [
+            (ev::SESSION_CREATED, json!({"session":"s","brain":"test"})),
+            (ev::SAY, json!({"text":"first"})),
+            (ev::SAY, json!({"text":"second"})),
+            (ev::TASK_UPDATED, json!({"task_id":1,"state":"done","title":"test"})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            brain
+                .send_text(encode(kind, Some("s"), 0.0, i as u64 + 1, &data))
+                .unwrap();
+        }
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        let lines = RefCell::new(Vec::new());
+        let mut times = [0, 100, 100, 250, 250, 250].into_iter();
+        wait_for_task(
+            &mut c,
+            Duration::from_secs(2),
+            args.refresh,
+            || {
+                let ms = times.next().unwrap();
+                if ms == 100 {
+                    assert_eq!(*lines.borrow(), ["say: first"]);
+                    assert_eq!(*h.grabs.borrow(), 1);
+                }
+                Duration::from_millis(ms)
+            },
+            |line| lines.borrow_mut().push(line),
+        )
+        .unwrap();
+        assert_eq!(lines.into_inner(), ["say: first", "say: second"]);
+        assert_eq!(*h.grabs.borrow(), 2);
     }
 
     #[test]
@@ -293,7 +381,13 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(
+                &mut c,
+                budget,
+                Duration::from_secs(1),
+                || clock.next().unwrap_or(budget),
+                |_| {},
+            );
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);

@@ -114,7 +114,7 @@ impl<T: Transport> Client<T> {
         self.stopped
     }
 
-    fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
+    pub(crate) fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
         self.ids += 1;
         let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);
         self.t.send_text(text)
@@ -161,6 +161,14 @@ impl<T: Transport> Client<T> {
             }
         }
         Err("no session.created from the brain".into())
+    }
+
+    pub(crate) fn send_audio(&mut self, seq: u32, pcm: &[u8]) -> Result<(), String> {
+        if self.stopped || self.guard.tripped().is_some() || pcm.len() & 1 != 0 {
+            return Err("invalid or stopped audio stream".into());
+        }
+        self.t
+            .send_binary(media::encode(MediaKind::AudioIn, self.now(), seq, pcm))
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
@@ -337,7 +345,10 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::LiveState { .. }
+            | BrainEvent::LiveTranscript { .. }
+            | BrainEvent::TaskUpdated(_)
+            | BrainEvent::Other(_) => {}
         }
         Ok(())
     }

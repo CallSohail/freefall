@@ -399,6 +399,8 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    LiveState { on: bool, error: Option<String> },
+    LiveTranscript { role: String, text: String },
     Other(String),
 }
 
@@ -417,6 +419,14 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState {
+                on: env.data["on"].as_bool().ok_or("missing live state")?,
+                error: env.data["error"].as_str().map(String::from),
+            },
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript {
+                role: env.data["role"].as_str().ok_or("missing role")?.to_owned(),
+                text: env.data["text"].as_str().ok_or("missing transcript")?.to_owned(),
+            },
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
